@@ -1,0 +1,306 @@
+#cloud-config
+autoinstall:
+  version: 1
+  apt:
+    preserve_sources_list: false
+    primary:
+      - arches: [amd64]
+        uri: http://archive.ubuntu.com/ubuntu
+    geoip: true
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  timezone: Etc/UTC
+  identity:
+    hostname: zfs-noble
+    username: cevin
+    # 请替换为你自己的加密密码（SHA-512 crypt）。可用 `openssl passwd -6` 生成。
+    password: "test123456"
+  ssh:
+    install-server: true
+    authorized-keys: []
+    allow-pw: true
+
+  # 只让 curtin 负责“分区+挂载” p1/p2/p3；根系统由 late-commands 完成 debootstrap 到 ZFS
+  storage:
+    config:
+      # ====== 磁盘 1（nvme1n1）======
+      - ptable: gpt
+        serial: auto
+        wipe: superblock
+        preserve: false
+        name: nvme1n1
+        grub_device: false
+        type: disk
+        id: disk-nvme1
+        match:
+          name: /dev/nvme1n1
+
+      - device: disk-nvme1
+        size: 1073741824   # 1G
+        flag: boot
+        number: 1
+        type: partition
+        id: nvme1p1
+
+      - device: disk-nvme1
+        size: 2147483648   # 2G
+        number: 2
+        type: partition
+        id: nvme1p2
+
+      - device: disk-nvme1
+        size: 68719476736  # 64G
+        number: 3
+        type: partition
+        id: nvme1p3
+
+      - device: disk-nvme1
+        size: 139586437120 # 130G
+        number: 4
+        type: partition
+        id: nvme1p4
+
+      - device: disk-nvme1
+        size: -1            # 剩余全部
+        number: 5
+        type: partition
+        id: nvme1p5
+
+      # EFI (vfat)
+      - fstype: fat32
+        volume: nvme1p1
+        label: EFI1
+        type: format
+        id: fs-efi1
+
+      - device: fs-efi1
+        path: /boot/efi
+        type: mount
+        id: mnt-efi1
+
+      # /boot (ext4)
+      - fstype: ext4
+        volume: nvme1p2
+        label: BOOT1
+        type: format
+        id: fs-boot1
+
+      - device: fs-boot1
+        path: /boot
+        type: mount
+        id: mnt-boot1
+
+      # swap
+      - fstype: swap
+        volume: nvme1p3
+        type: format
+        id: fs-swap1
+
+      - device: fs-swap1
+        type: mount
+        path: none
+        id: mnt-swap1
+
+      # ====== 磁盘 2（nvme2n1）======
+      - ptable: gpt
+        serial: auto
+        wipe: superblock
+        preserve: false
+        name: nvme2n1
+        grub_device: false
+        type: disk
+        id: disk-nvme2
+        match:
+          name: /dev/nvme2n1
+
+      - device: disk-nvme2
+        size: 1073741824   # 1G
+        flag: boot
+        number: 1
+        type: partition
+        id: nvme2p1
+
+      - device: disk-nvme2
+        size: 2147483648   # 2G
+        number: 2
+        type: partition
+        id: nvme2p2
+
+      - device: disk-nvme2
+        size: 68719476736  # 64G
+        number: 3
+        type: partition
+        id: nvme2p3
+
+      - device: disk-nvme2
+        size: 139586437120 # 130G
+        number: 4
+        type: partition
+        id: nvme2p4
+
+      - device: disk-nvme2
+        size: -1            # 剩余全部
+        number: 5
+        type: partition
+        id: nvme2p5
+
+      # EFI2 (vfat)
+      - fstype: fat32
+        volume: nvme2p1
+        label: EFI2
+        type: format
+        id: fs-efi2
+
+      - device: fs-efi2
+        path: /boot/efi2
+        type: mount
+        id: mnt-efi2
+
+      # /boot2 (ext4) —— 仅作备份存放 grub/内核
+      - fstype: ext4
+        volume: nvme2p2
+        label: BOOT2
+        type: format
+        id: fs-boot2
+
+      - device: fs-boot2
+        path: /boot2
+        type: mount
+        id: mnt-boot2
+
+      # swap2
+      - fstype: swap
+        volume: nvme2p3
+        type: format
+        id: fs-swap2
+
+      - device: fs-swap2
+        type: mount
+        path: none
+        id: mnt-swap2
+
+  # 不让 subiquity 安装任何桌面/服务器任务，由我们在 late-commands 里用 debootstrap+apt 完成
+  packages: []
+
+  user-data:
+    disable_root: false
+
+  # 关键：在这里创建 ZFS、debootstrap 到 /target、安装内核和引导器
+  late-commands:
+    - curtin in-target -- bash -c 'echo "[info] in-target reached (will be replaced in next step)"; true'
+    - |
+      curtin -v curtin-commands <<'EOS'
+      #!/bin/bash
+      set -euo pipefail
+
+      echo "=== (1) 安装 debootstrap、zfs、基本工具到 live 环境以便操作 ==="
+      apt-get update
+      DEBIAN_FRONTEND=noninteractive apt-get install -y debootstrap zfsutils-linux zfs-initramfs gdisk dosfstools rsync efibootmgr grub-efi-amd64-signed shim-signed ca-certificates
+
+      echo "=== (2) 组建 ZFS mirror 池：rpool/homepool ==="
+      DISK1=/dev/nvme1n1
+      DISK2=/dev/nvme2n1
+      EFI1=${DISK1}p1; BOOT1=${DISK1}p2; SWAP1=${DISK1}p3; R1=${DISK1}p4; H1=${DISK1}p5
+      EFI2=${DISK2}p1; BOOT2=${DISK2}p2; SWAP2=${DISK2}p3; R2=${DISK2}p4; H2=${DISK2}p5
+
+      modprobe zfs || true
+
+      # 创建 rpool（mirror）
+      zpool create -f -o ashift=12 -O atime=off -O compression=zstd -O xattr=sa -O acltype=posixacl \
+        -O mountpoint=none rpool mirror "$R1" "$R2"
+
+      # 创建 homepool（mirror）
+      zpool create -f -o ashift=12 -O atime=off -O compression=zstd -O xattr=sa -O acltype=posixacl \
+        -O mountpoint=none homepool mirror "$H1" "$H2"
+
+      echo "=== (3) 创建数据集并挂载到 /target ==="
+      zfs create -o canmount=off -o mountpoint=none rpool/ROOT
+      zfs create -o mountpoint=/ -o canmount=noauto rpool/ROOT/noble
+      zfs mount rpool/ROOT/noble
+
+      for ds mp in "usr /usr" "var /var" "opt /opt" "root /root" "srv /srv" "tmp /tmp"; do
+        set -- $ds
+      done
+
+      zfs create -o mountpoint=/usr rpool/usr
+      zfs create -o mountpoint=/var rpool/var
+      zfs create -o mountpoint=/opt rpool/opt
+      zfs create -o mountpoint=/root rpool/root
+      zfs create -o mountpoint=/srv rpool/srv
+      zfs create -o mountpoint=/tmp -o setuid=off -o devices=off rpool/tmp
+
+      zfs create -o mountpoint=/home homepool/home
+
+      # 将 /target 绑定到 ZFS 根
+      mount --bind /target /target
+      # 挂好子挂载点（确保目录存在）
+      mkdir -p /target/{usr,var,opt,root,srv,tmp,home,boot,boot2}
+      mount -t zfs rpool/usr  /target/usr
+      mount -t zfs rpool/var  /target/var
+      mount -t zfs rpool/opt  /target/opt
+      mount -t zfs rpool/root /target/root
+      mount -t zfs rpool/srv  /target/srv
+      mount -t zfs rpool/tmp  /target/tmp
+      mount -t zfs homepool/home /target/home
+
+      echo "=== (4) 挂载 /boot、/boot2、EFI 分区到 /target ==="
+      # 注意：这些分区此前已由 curtin 挂到 /target/boot /target/boot2 /target/boot/efi /target/boot/efi2
+      # 有时 subiquity 的挂载点是现成的，如需兜底，强制一次：
+      mountpoint -q /target/boot     || mount "$BOOT1" /target/boot
+      mountpoint -q /target/boot2    || mount "$BOOT2" /target/boot2
+      mountpoint -q /target/boot/efi || mount "$EFI1"  /target/boot/efi
+      mountpoint -q /target/boot/efi2|| mount "$EFI2"  /target/boot/efi2 || true
+
+      echo "=== (5) debootstrap 基础系统到 ZFS 根 ==="
+      UBUNTU_CODENAME=noble
+      MIRROR_URL=http://archive.ubuntu.com/ubuntu
+      debootstrap --components=main,restricted,universe,multiverse "$UBUNTU_CODENAME" /target "$MIRROR_URL"
+
+      echo "=== (6) chroot 配置：内核、ZFS、GRUB、fstab ==="
+      for d in dev dev/pts proc sys run; do mount --rbind "/$d" "/target/$d"; done
+      chroot /target /bin/bash -eux <<'CHROOT'
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get install -y locales tzdata vim less wget curl ca-certificates
+        ln -fs /usr/share/zoneinfo/Etc/UTC /etc/localtime
+        dpkg-reconfigure -f noninteractive tzdata
+        locale-gen en_US.UTF-8 || true
+        update-locale LANG=en_US.UTF-8
+
+        # 内核 + ZFS + 引导器
+        apt-get install -y linux-generic zfsutils-linux zfs-initramfs grub-efi-amd64-signed shim-signed efibootmgr
+
+        # /etc/fstab（只写非 ZFS）
+        cat >/etc/fstab <<'FSTAB'
+# /boot 与 EFI 由 UUID 填充，swap 也是；ZFS 根不写在 fstab
+LABEL=BOOT1    /boot        ext4  defaults        0 1
+LABEL=BOOT2    /boot2       ext4  defaults        0 1
+LABEL=EFI1     /boot/efi    vfat  umask=0077      0 1
+LABEL=EFI2     /boot/efi2   vfat  umask=0077      0 1
+LABEL=swap1    none         swap  sw,pri=100      0 0
+LABEL=swap2    none         swap  sw,pri=100      0 0
+FSTAB
+
+        # ZFS 引导指针
+        zpool set bootfs=rpool/ROOT/noble rpool
+
+        # 生成 initramfs & grub 配置
+        update-initramfs -c -k all
+        update-grub || true
+
+        # 安装 GRUB 到两个 EFI
+        grub-install --target=x86_64-efi --efi-directory=/boot/efi  --bootloader-id=ubuntu --recheck
+        grub-install --target=x86_64-efi --efi-directory=/boot/efi2 --bootloader-id=ubuntu --recheck || true
+        update-grub
+
+        # 可选：安装桌面（如不需要 GUI，删除此行）
+        apt-get install -y ubuntu-desktop
+CHROOT
+
+      echo "=== (7) 清理绑定挂载，准备重启 ==="
+      for d in run sys proc dev/pts dev; do umount -R /target/$d || true; done
+      sync
+      EOS
+
+  shutdown: reboot
